@@ -832,7 +832,7 @@ class AttendanceRepository extends BaseRepository
         return $this->findById($newId);
     }
 
-    public function deleteByAdmin(int $attendanceId, array $actor): bool
+    public function deleteByAdmin(int $attendanceId, array $actor): string
     {
         if (($actor['role'] ?? '') !== 'admin') {
             throw new RuntimeException('Only admin can delete attendance records.');
@@ -843,8 +843,44 @@ class AttendanceRepository extends BaseRepository
             throw new RuntimeException('Attendance record not found.');
         }
 
-        $stmt = $this->db->prepare("DELETE FROM attendance WHERE id = :id");
-        return $stmt->execute(['id' => $attendanceId]);
+        if (($record['status'] ?? '') === 'absent') {
+            // If already marked absent, permanently remove the row from DB
+            $stmt = $this->db->prepare("DELETE FROM attendance WHERE id = :id");
+            $stmt->execute(['id' => $attendanceId]);
+            return 'permanently_deleted';
+        }
+
+        // When deleting an active/present attendance record, mark it as 'absent'
+        // with cleared punches so it counts properly in Absent calculations & Salary deduction
+        $stmt = $this->db->prepare("
+            UPDATE attendance 
+            SET status = 'absent',
+                clock_in = NULL,
+                clock_out = NULL,
+                break_start_time = NULL,
+                break_end_time = NULL,
+                break_seconds = 0,
+                break_deduction_seconds = 0,
+                total_work_seconds = 0,
+                overtime_seconds = 0,
+                overtime_approved = 0,
+                remarks = 'Deleted by Admin (Marked Absent)',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = :id
+        ");
+        $stmt->execute(['id' => $attendanceId]);
+
+        $this->syncSessionFromAttendance(
+            (int) $record['user_id'],
+            $record['date'],
+            null,
+            null,
+            0,
+            0,
+            'absent'
+        );
+
+        return 'marked_absent';
     }
 
     public function listEditableAttendance(array $filters, array $user): array

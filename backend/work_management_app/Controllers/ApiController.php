@@ -10,6 +10,8 @@ use App\Repositories\AwardRepository;
 use App\Repositories\DepartmentRepository;
 use App\Repositories\SettingsRepository;
 use App\Repositories\RoleRepository;
+use App\Repositories\SalaryRepository;
+use App\Repositories\ShiftRepository;
 use App\Repositories\TaskRepository;
 use App\Repositories\TimeTrackingRepository;
 use App\Repositories\UserRepository;
@@ -278,12 +280,44 @@ class ApiController
             $record = (new AttendanceRepository())->updateByAdmin((int) $params['id'], $request->all(), $this->user());
             $timeTracking = (new TimeTrackingRepository())->summary((int) $record['user_id']);
             Response::json([
+                'success' => true,
                 'message' => 'Attendance record updated successfully.',
                 'record' => $record,
                 'timeTracking' => $timeTracking,
             ]);
         } catch (RuntimeException $exception) {
-            Response::json(['message' => $exception->getMessage()], 422);
+            Response::json(['success' => false, 'message' => $exception->getMessage()], 422);
+        }
+    }
+
+    public function createAttendance(Request $request): void
+    {
+        try {
+            $record = (new AttendanceRepository())->createByAdmin($request->all(), $this->user());
+            Response::json([
+                'success' => true,
+                'message' => 'Attendance record created successfully.',
+                'record' => $record,
+            ]);
+        } catch (RuntimeException $exception) {
+            Response::json(['success' => false, 'message' => $exception->getMessage()], 422);
+        }
+    }
+
+    public function deleteAttendance(Request $request, array $params): void
+    {
+        try {
+            $result = (new AttendanceRepository())->deleteByAdmin((int) $params['id'], $this->user());
+            $msg = ($result === 'permanently_deleted')
+                ? 'Attendance record permanently removed.'
+                : 'Attendance record deleted and marked as Absent.';
+            Response::json([
+                'success' => true,
+                'action' => $result,
+                'message' => $msg,
+            ]);
+        } catch (RuntimeException $exception) {
+            Response::json(['success' => false, 'message' => $exception->getMessage()], 422);
         }
     }
 
@@ -299,6 +333,30 @@ class ApiController
         Response::json([
             'message' => 'Attendance rules saved successfully.',
             'rules' => $rules,
+        ]);
+    }
+
+    public function updateAppearanceSettings(Request $request): void
+    {
+        try {
+            $settings = (new SettingsRepository())->updateAppearanceSettings($request->all());
+            $_SESSION['app_font_scale'] = $settings['font_scale'];
+            Response::json([
+                'success' => true,
+                'message' => 'Font size preference saved successfully.',
+                'settings' => $settings,
+            ]);
+        } catch (\Throwable $exception) {
+            Response::json(['success' => false, 'message' => $exception->getMessage()], 422);
+        }
+    }
+
+    public function getAppearanceSettings(): void
+    {
+        $settings = (new SettingsRepository())->getAppearanceSettings();
+        Response::json([
+            'success' => true,
+            'settings' => $settings,
         ]);
     }
 
@@ -430,6 +488,117 @@ class ApiController
             Response::json(['message' => 'Password updated successfully.']);
         } catch (RuntimeException $exception) {
             Response::json(['message' => $exception->getMessage()], 422);
+        }
+    }
+
+    public function updateEmployeeSalary(Request $request): void
+    {
+        try {
+            $user = $this->user();
+            if (!in_array($user['role'] ?? '', ['admin', 'manager'], true)) {
+                Response::json(['message' => 'Unauthorized action.'], 403);
+                return;
+            }
+
+            $userId = (int) $request->input('user_id', 0);
+            $baseSalary = (float) $request->input('base_salary', 0);
+
+            if ($userId <= 0) {
+                throw new RuntimeException('Invalid employee ID.');
+            }
+
+            if ($baseSalary < 0) {
+                throw new RuntimeException('Salary amount cannot be negative.');
+            }
+
+            $repo = new SalaryRepository();
+            $repo->updateBaseSalary($userId, $baseSalary);
+
+            Response::json([
+                'success' => true,
+                'message' => 'Employee base salary updated successfully.',
+                'base_salary' => $baseSalary,
+            ]);
+        } catch (RuntimeException $exception) {
+            Response::json(['message' => $exception->getMessage()], 422);
+        }
+    }
+
+    public function recordSalaryPayment(Request $request): void
+    {
+        try {
+            $user = $this->user();
+            if (!in_array($user['role'] ?? '', ['admin', 'manager'], true)) {
+                Response::json(['message' => 'Unauthorized action.'], 403);
+                return;
+            }
+
+            $userId = (int) $request->input('user_id', 0);
+            $month = trim((string) $request->input('month', ''));
+            $paidAmount = (float) $request->input('paid_amount', 0);
+
+            if ($userId <= 0) {
+                throw new RuntimeException('Invalid employee ID.');
+            }
+            if (!preg_match('/^\d{4}-\d{2}$/', $month)) {
+                throw new RuntimeException('Valid month (YYYY-MM) is required.');
+            }
+
+            $payload = [
+                'user_id' => $userId,
+                'month' => $month,
+                'base_salary' => (float) $request->input('base_salary', 0),
+                'total_cut_days' => (int) $request->input('total_cut_days', 0),
+                'deduction_amount' => (float) $request->input('deduction_amount', 0),
+                'net_salary' => (float) $request->input('net_salary', $paidAmount),
+                'paid_amount' => $paidAmount,
+                'payment_method' => (string) $request->input('payment_method', 'Bank Transfer'),
+                'payment_date' => (string) $request->input('payment_date', date('Y-m-d')),
+                'transaction_reference' => (string) $request->input('transaction_reference', ''),
+                'remarks' => (string) $request->input('remarks', ''),
+                'paid_by' => (int) ($user['id'] ?? 0),
+            ];
+
+            $repo = new SalaryRepository();
+            $result = $repo->recordPayment($payload);
+
+            Response::json($result);
+        } catch (RuntimeException $exception) {
+            Response::json(['message' => $exception->getMessage()], 422);
+        } catch (\Throwable $e) {
+            Response::json(['message' => 'Payment processing failed: ' . $e->getMessage()], 500);
+        }
+    }
+
+    public function revertSalaryPayment(Request $request): void
+    {
+        try {
+            $user = $this->user();
+            if (!in_array($user['role'] ?? '', ['admin', 'manager'], true)) {
+                Response::json(['message' => 'Unauthorized action.'], 403);
+                return;
+            }
+
+            $userId = (int) $request->input('user_id', 0);
+            $month = trim((string) $request->input('month', ''));
+
+            if ($userId <= 0 || !preg_match('/^\d{4}-\d{2}$/', $month)) {
+                throw new RuntimeException('Invalid employee ID or month.');
+            }
+
+            $repo = new SalaryRepository();
+            $repo->revertPayment($userId, $month);
+
+            Response::json([
+                'success' => true,
+                'message' => 'Salary payment record reverted to unpaid.',
+                'user_id' => $userId,
+                'month' => $month,
+            ]);
+        } catch (RuntimeException $exception) {
+            Response::json(['message' => $exception->getMessage()], 422);
+        } catch (\Throwable $e) {
+            Response::json(['message' => 'Reverting payment failed: ' . $e->getMessage()], 500);
         }
     }
 
@@ -713,7 +882,6 @@ class ApiController
     public function scanCandidates(Request $request, array $params = []): void
     {
         try {
-            $this->user();
             $candidates = (new UserRepository())->attendanceCandidates();
             $formatted = [];
             foreach ($candidates as $c) {
@@ -770,7 +938,6 @@ class ApiController
     public function scanEmployeeStatus(Request $request, array $params): void
     {
         try {
-            $this->user();
             $userId = (int) ($params['id'] ?? 0);
             if ($userId <= 0) {
                 throw new RuntimeException('Invalid employee ID.');
@@ -815,7 +982,6 @@ class ApiController
     public function scanPunch(Request $request, array $params = []): void
     {
         try {
-            $this->user();
             $payload = $request->all();
             $userId = (int) ($payload['employee_id'] ?? 0);
             if ($userId <= 0) {
@@ -844,21 +1010,10 @@ class ApiController
                     $existingAttendance = $timeTrackingRepo->todayAttendance($userId);
                     if ($existingAttendance && !empty($existingAttendance['clock_in'])) {
                         $clockInTime = date('h:i A', strtotime($existingAttendance['clock_in']));
-                        $summary = $timeTrackingRepo->summary($userId);
-                        Response::json([
-                            'success' => true,
-                            'already_marked' => true,
-                            'action' => 'punchIn',
-                            'employee_id' => $userId,
-                            'employee_name' => $targetUser['name'],
-                            'designation' => $targetUser['designation'] ?: 'Team Member',
-                            'department' => $targetUser['department'] ?: '',
-                            'status' => $summary['status'],
-                            'summary' => $summary,
-                            'time' => $clockInTime,
-                            'message' => "Already punched in today at {$clockInTime}."
-                        ]);
-                        return;
+                        throw new RuntimeException("Already punched in today at {$clockInTime}. Duplicate punch in is not allowed.");
+                    }
+                    if ($existingAttendance && !empty($existingAttendance['clock_out'])) {
+                        throw new RuntimeException('Shift is already completed for today. You cannot punch in again.');
                     }
                     $timeTrackingService->punchIn($userId);
                     $resultMessage = 'Punch In recorded successfully!';
@@ -868,6 +1023,17 @@ class ApiController
                 case 'takebreak':
                 case 'startbreak':
                 case 'break':
+                    $existingAttendance = $timeTrackingRepo->todayAttendance($userId);
+                    if (!$existingAttendance || empty($existingAttendance['clock_in'])) {
+                        throw new RuntimeException('Please punch in first before taking a break.');
+                    }
+                    if (!empty($existingAttendance['clock_out'])) {
+                        throw new RuntimeException('Shift is already completed for today.');
+                    }
+                    $activeSession = $timeTrackingRepo->activeSession($userId);
+                    if ($activeSession && ($activeSession['status'] ?? '') === 'break') {
+                        throw new RuntimeException('Break is already active.');
+                    }
                     $timeTrackingService->takeBreak($userId);
                     $resultMessage = 'Break started successfully.';
                     $statusLabel = 'On Break';
@@ -876,6 +1042,17 @@ class ApiController
                 case 'resume':
                 case 'resumework':
                 case 'endbreak':
+                    $existingAttendance = $timeTrackingRepo->todayAttendance($userId);
+                    if (!$existingAttendance || empty($existingAttendance['clock_in'])) {
+                        throw new RuntimeException('Please punch in first.');
+                    }
+                    if (!empty($existingAttendance['clock_out'])) {
+                        throw new RuntimeException('Shift is already completed for today.');
+                    }
+                    $activeSession = $timeTrackingRepo->activeSession($userId);
+                    if (!$activeSession || ($activeSession['status'] ?? '') !== 'break') {
+                        throw new RuntimeException('You are not currently on break.');
+                    }
                     $timeTrackingService->resume($userId);
                     $resultMessage = 'Work resumed successfully.';
                     $statusLabel = 'Resumed Work';
@@ -884,6 +1061,14 @@ class ApiController
                 case 'punchout':
                 case 'clockout':
                 case 'out':
+                    $existingAttendance = $timeTrackingRepo->todayAttendance($userId);
+                    if (!$existingAttendance || empty($existingAttendance['clock_in'])) {
+                        throw new RuntimeException('Please punch in first before punching out.');
+                    }
+                    if (!empty($existingAttendance['clock_out'])) {
+                        $clockOutTime = date('h:i A', strtotime($existingAttendance['clock_out']));
+                        throw new RuntimeException("Already punched out today at {$clockOutTime}.");
+                    }
                     $timeTrackingService->punchOut($userId);
                     $resultMessage = 'Shift completed. Punch Out recorded successfully!';
                     $statusLabel = 'Punched Out';
@@ -911,10 +1096,114 @@ class ApiController
                 'message' => $resultMessage . " ({$currentTime})"
             ]);
         } catch (\Throwable $exception) {
+            $errSummary = null;
+            if (!empty($userId)) {
+                try {
+                    $errSummary = (new TimeTrackingRepository())->summary($userId);
+                } catch (\Throwable $e) {}
+            }
+
             Response::json([
                 'success' => false,
+                'summary' => $errSummary,
                 'message' => $exception->getMessage()
             ], 422);
+        }
+    }
+
+    public function recentLogs(Request $request = null, array $params = []): void
+    {
+        try {
+            $config = require __DIR__ . '/../Config/config.php';
+            $db = \App\Core\Database::connection($config['db']);
+            $stmt = $db->query("
+                SELECT a.user_id, u.name, u.designation, u.department, a.clock_in, a.clock_out, a.status 
+                FROM attendance a 
+                INNER JOIN users u ON a.user_id = u.id 
+                WHERE a.date = CURDATE() AND (a.clock_in IS NOT NULL OR a.clock_out IS NOT NULL)
+                ORDER BY a.updated_at DESC, a.clock_in DESC 
+                LIMIT 10
+            ");
+            $logs = $stmt->fetchAll();
+            Response::json(['success' => true, 'logs' => $logs ?: []]);
+        } catch (\Throwable $exception) {
+            Response::json(['success' => false, 'message' => $exception->getMessage(), 'logs' => []], 200);
+        }
+    }
+
+    public function shifts(Request $request = null, array $params = []): void
+    {
+        try {
+            Auth::requireRole(['admin']);
+            $repo = new ShiftRepository();
+            Response::json([
+                'success' => true,
+                'shifts' => $repo->all(),
+                'grouped' => $repo->grouped(),
+            ]);
+        } catch (\Throwable $exception) {
+            Response::json(['success' => false, 'message' => $exception->getMessage()], 422);
+        }
+    }
+
+    public function createShift(Request $request = null, array $params = []): void
+    {
+        try {
+            Auth::requireRole(['admin']);
+            $payload = $request ? $request->all() : $_POST;
+            $shift = (new ShiftRepository())->create($payload);
+            if (!$this->expectsJsonRequest()) {
+                Response::redirect('/admin/shifts?saved=1');
+                return;
+            }
+            Response::json(['success' => true, 'message' => 'Group created successfully.', 'shift' => $shift]);
+        } catch (\Throwable $exception) {
+            if (!$this->expectsJsonRequest()) {
+                Response::redirect('/admin/shifts?error=' . urlencode($exception->getMessage()));
+                return;
+            }
+            Response::json(['success' => false, 'message' => $exception->getMessage()], 422);
+        }
+    }
+
+    public function updateShift(Request $request = null, array $params = []): void
+    {
+        try {
+            Auth::requireRole(['admin']);
+            $shiftId = (int) ($params['id'] ?? 0);
+            $payload = $request ? $request->all() : $_POST;
+            $shift = (new ShiftRepository())->update($shiftId, $payload);
+            if (!$this->expectsJsonRequest()) {
+                Response::redirect('/admin/shifts?saved=1');
+                return;
+            }
+            Response::json(['success' => true, 'message' => 'Group updated & linked employees synced.', 'shift' => $shift]);
+        } catch (\Throwable $exception) {
+            if (!$this->expectsJsonRequest()) {
+                Response::redirect('/admin/shifts?error=' . urlencode($exception->getMessage()));
+                return;
+            }
+            Response::json(['success' => false, 'message' => $exception->getMessage()], 422);
+        }
+    }
+
+    public function deleteShift(Request $request = null, array $params = []): void
+    {
+        try {
+            Auth::requireRole(['admin']);
+            $shiftId = (int) ($params['id'] ?? 0);
+            (new ShiftRepository())->delete($shiftId);
+            if (!$this->expectsJsonRequest()) {
+                Response::redirect('/admin/shifts?deleted=1');
+                return;
+            }
+            Response::json(['success' => true, 'message' => 'Group deleted successfully.']);
+        } catch (\Throwable $exception) {
+            if (!$this->expectsJsonRequest()) {
+                Response::redirect('/admin/shifts?error=' . urlencode($exception->getMessage()));
+                return;
+            }
+            Response::json(['success' => false, 'message' => $exception->getMessage()], 422);
         }
     }
 }

@@ -804,7 +804,7 @@ async function submitAddAttendanceForm(event) {
 
 // --- Delete Attendance Handler ---
 async function deleteAttendanceRecord(id, empName, date) {
-    if (!confirm(`Are you sure you want to delete attendance record for ${empName} on ${date}? This cannot be undone.`)) {
+    if (!confirm(`Are you sure you want to delete attendance record for ${empName} on ${date}? It will be marked as Absent.`)) {
         return;
     }
 
@@ -820,16 +820,10 @@ async function deleteAttendanceRecord(id, empName, date) {
             throw new Error(data.message || 'Failed to delete record');
         }
 
-        showToast('Attendance record deleted.');
-        const row = document.getElementById(`attendance-row-${id}`);
-        if (row) {
-            row.style.transition = 'all 0.3s ease';
-            row.style.opacity = '0';
-            row.style.transform = 'scale(0.9)';
-            setTimeout(() => row.remove(), 300);
-        } else {
+        showToast(data.message || 'Attendance record updated.');
+        setTimeout(() => {
             window.location.reload();
-        }
+        }, 400);
     } catch (err) {
         showToast(err.message, true);
     }
