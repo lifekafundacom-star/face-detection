@@ -27,9 +27,13 @@ class AttendanceRepository extends BaseRepository
                 u.email,
                 u.department,
                 u.designation,
+                u.employee_code,
+                u.shift_name,
                 u.profile_image,
                 u.profile_thumbnail,
                 u.profile_image_path,
+                u.face_reference_thumbnail,
+                u.face_reference_image,
                 a.id AS attendance_id,
                 a.date,
                 a.status AS attendance_status,
@@ -245,6 +249,173 @@ class AttendanceRepository extends BaseRepository
                 $row = $this->resolveLiveEntry($row, $session, $rules);
             }
             $entries[] = $this->decorateEntry($row);
+        }
+
+        return $entries;
+    }
+
+    public function reportEntries(array $filters = []): array
+    {
+        $rules = (new SettingsRepository())->attendanceRulesForEngine();
+        $graceMinutes = (int) ($rules['grace_minutes'] ?? 15);
+        $defaultOfficeStart = $rules['office_start_time'] ?? '09:00:00';
+
+        $tab = $filters['tab'] ?? 'all';
+        $period = $filters['period'] ?? null;
+        $fromDate = $filters['from_date'] ?? null;
+        $toDate = $filters['to_date'] ?? null;
+
+        if (!empty($period) && (empty($fromDate) || empty($toDate))) {
+            if ($period === 'today') {
+                $fromDate = date('Y-m-d');
+                $toDate = date('Y-m-d');
+            } elseif ($period === 'yesterday') {
+                $fromDate = date('Y-m-d', strtotime('-1 day'));
+                $toDate = date('Y-m-d', strtotime('-1 day'));
+            } elseif ($period === 'last_month') {
+                $fromDate = date('Y-m-01', strtotime('first day of last month'));
+                $toDate = date('Y-m-t', strtotime('last day of last month'));
+            } elseif ($period === 'this_month') {
+                $fromDate = date('Y-m-01');
+                $toDate = date('Y-m-d');
+            }
+        }
+
+        $fromDate = $fromDate ?: date('Y-m-01');
+        $toDate = $toDate ?: date('Y-m-d');
+        $userId = !empty($filters['user_id']) ? (int) $filters['user_id'] : null;
+        $department = !empty($filters['department']) ? trim((string) $filters['department']) : null;
+        $status = !empty($filters['status']) ? trim((string) $filters['status']) : null;
+
+        $conditions = ['a.date BETWEEN :from_date AND :to_date', 'u.deleted_at IS NULL'];
+        $params = [
+            'from_date' => $fromDate,
+            'to_date' => $toDate,
+        ];
+
+        if ($userId) {
+            $conditions[] = 'a.user_id = :user_id';
+            $params['user_id'] = $userId;
+        }
+
+        if ($department) {
+            $conditions[] = 'u.department = :department';
+            $params['department'] = $department;
+        }
+
+        if ($tab === 'defaulters') {
+            $conditions[] = "a.status IN ('absent', 'late')";
+        } elseif ($status) {
+            $conditions[] = 'a.status = :status';
+            $params['status'] = $status;
+        }
+
+        $shiftRepo = new ShiftRepository();
+        $shiftsById = [];
+        foreach ($shiftRepo->all() as $s) {
+            $shiftsById[(int) $s['id']] = $s;
+        }
+
+        $sql = "
+            SELECT 
+                a.*,
+                u.name,
+                u.employee_code,
+                u.department,
+                u.designation,
+                u.shift_id,
+                u.shift_name AS user_shift_name,
+                u.shift_start,
+                u.shift_end,
+                COALESCE(u.base_salary, 30000.00) AS base_salary
+            FROM attendance a
+            JOIN users u ON u.id = a.user_id
+            WHERE " . implode(' AND ', $conditions) . "
+            ORDER BY a.date DESC, u.name ASC
+        ";
+
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll();
+
+        $entries = [];
+        foreach ($rows as $row) {
+            $dayOfWeek = (int) date('w', strtotime($row['date']));
+            $isSunday = ($dayOfWeek === 0);
+            $dayName = date('l', strtotime($row['date']));
+
+            $decorated = $this->decorateEntry($row);
+            $decorated['is_sunday'] = $isSunday;
+            $decorated['day_name'] = $dayName;
+            $decorated['formatted_date'] = date('d M Y', strtotime($row['date']));
+
+            $shiftStart = !empty($row['shift_start']) ? $row['shift_start'] : $defaultOfficeStart;
+            $userShiftId = (int) ($row['shift_id'] ?? 0);
+            $userShift = $shiftsById[$userShiftId] ?? [
+                'name' => $row['user_shift_name'] ?: 'General Shift',
+                'start_time' => $shiftStart,
+                'end_time' => $row['shift_end'] ?: '18:00:00',
+                'grace_minutes' => $graceMinutes,
+                'minor_delay_minutes' => 30,
+                'minor_delay_deduction' => 0,
+                'minor_delay_deduction_type' => 'amount',
+                'major_delay_minutes' => 60,
+                'major_delay_deduction' => 0,
+                'major_delay_deduction_type' => 'amount',
+                'half_day_minutes' => 120,
+                'half_day_deduction' => 0.5,
+                'half_day_deduction_type' => 'day_fraction',
+            ];
+
+            $daysInRowMonth = (int) date('t', strtotime($row['date']));
+            $baseSalary = max(0.0, (float) ($row['base_salary'] ?? 30000.0));
+            $perDayRate = $daysInRowMonth > 0 ? ($baseSalary / $daysInRowMonth) : 0.0;
+
+            $timingStatus = 'on_time';
+            $penaltyTier = 'on_time';
+            $penaltyLabel = 'On Time';
+            $lateMinutes = 0;
+            $penaltyDeduction = 0.0;
+
+            if ($decorated['status'] === 'absent') {
+                $timingStatus = 'absent';
+                $penaltyTier = 'absent';
+                $penaltyLabel = 'Absent';
+            } elseif ($isSunday && empty($decorated['clock_in'])) {
+                $timingStatus = 'sunday';
+                $penaltyTier = 'sunday';
+                $penaltyLabel = 'Sunday';
+            } elseif (!empty($decorated['clock_in']) || $decorated['status'] === 'half_day') {
+                $eval = ShiftRepository::evaluatePunchPenalty(
+                    $userShift,
+                    $decorated['clock_in'] ?? null,
+                    (string) $row['date'],
+                    $perDayRate,
+                    (string) ($decorated['status'] ?? '')
+                );
+                $penaltyTier = $eval['tier'];
+                $penaltyLabel = $eval['label'];
+                $lateMinutes = (int) $eval['late_minutes'];
+                $penaltyDeduction = $isSunday ? 0.0 : (float) $eval['deduction_amount'];
+
+                $timingStatus = in_array($penaltyTier, ['minor_delay', 'major_delay', 'half_day'], true) || $decorated['status'] === 'late'
+                    ? 'late'
+                    : 'on_time';
+            } elseif (empty($decorated['clock_in'])) {
+                $timingStatus = 'absent';
+                $penaltyTier = 'absent';
+                $penaltyLabel = 'Absent';
+            }
+
+            $decorated['timing_status'] = $timingStatus;
+            $decorated['penalty_tier'] = $penaltyTier;
+            $decorated['penalty_label'] = $penaltyLabel;
+            $decorated['late_minutes_calc'] = $lateMinutes;
+            $decorated['penalty_deduction_amount'] = round($penaltyDeduction, 2);
+            $decorated['shift_start_display'] = substr((string) ($userShift['start_time'] ?? $shiftStart), 0, 5);
+            $decorated['shift_end_display'] = substr((string) ($userShift['end_time'] ?? ($row['shift_end'] ?: '18:00:00')), 0, 5);
+
+            $entries[] = $decorated;
         }
 
         return $entries;
@@ -578,6 +749,200 @@ class AttendanceRepository extends BaseRepository
         return $this->findById($attendanceId);
     }
 
+    public function createByAdmin(array $payload, array $actor): array
+    {
+        if (($actor['role'] ?? '') !== 'admin') {
+            throw new RuntimeException('Only admin can add attendance records.');
+        }
+
+        $userId = (int) ($payload['user_id'] ?? 0);
+        $date = trim((string) ($payload['date'] ?? ''));
+
+        if ($userId <= 0) {
+            throw new RuntimeException('Please select an employee.');
+        }
+
+        if (!$date || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+            throw new RuntimeException('A valid date (YYYY-MM-DD) is required.');
+        }
+
+        $stmt = $this->db->prepare("SELECT id FROM attendance WHERE user_id = :user_id AND date = :date LIMIT 1");
+        $stmt->execute(['user_id' => $userId, 'date' => $date]);
+        $existing = $stmt->fetch();
+        if ($existing) {
+            return $this->updateByAdmin((int) $existing['id'], $payload, $actor);
+        }
+
+        $rules = (new SettingsRepository())->attendanceRulesForEngine();
+        $status = (string) ($payload['status'] ?? 'present');
+        $clockIn = $this->normalizeTime($payload['clock_in'] ?? null);
+        $clockOut = $this->normalizeTime($payload['clock_out'] ?? null);
+        $breakSeconds = $this->parseDurationToSeconds($payload['break_time'] ?? 0);
+        $remarks = trim((string) ($payload['remarks'] ?? ''));
+        $shiftName = trim((string) ($payload['shift_name'] ?? 'General'));
+        $overtimeApproved = !empty($payload['overtime_approved']) ? 1 : 0;
+
+        if (in_array($status, ['absent', 'on_leave'], true)) {
+            $clockIn = null;
+            $clockOut = null;
+            $breakSeconds = 0;
+        }
+
+        $dummyRecord = ['date' => $date, 'user_id' => $userId, 'status' => $status];
+        [$status, $totalWorkSeconds, $overtimeSeconds, $breakDeductionSeconds] = $this->resolveAttendanceComputation(
+            $dummyRecord,
+            $clockIn,
+            $clockOut,
+            $breakSeconds,
+            $rules,
+            $status
+        );
+
+        $stmt = $this->db->prepare("
+            INSERT INTO attendance (
+                user_id, date, status, clock_in, clock_out,
+                break_seconds, break_deduction_seconds, total_work_seconds,
+                overtime_seconds, remarks, shift_name, overtime_approved,
+                created_at, updated_at
+            ) VALUES (
+                :user_id, :date, :status, :clock_in, :clock_out,
+                :break_seconds, :break_deduction_seconds, :total_work_seconds,
+                :overtime_seconds, :remarks, :shift_name, :overtime_approved,
+                CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            )
+        ");
+        $stmt->execute([
+            'user_id' => $userId,
+            'date' => $date,
+            'status' => $status,
+            'clock_in' => $clockIn,
+            'clock_out' => $clockOut,
+            'break_seconds' => $breakSeconds,
+            'break_deduction_seconds' => $breakDeductionSeconds,
+            'total_work_seconds' => $totalWorkSeconds,
+            'overtime_seconds' => $overtimeSeconds,
+            'remarks' => $remarks !== '' ? $remarks : null,
+            'shift_name' => $shiftName !== '' ? $shiftName : 'General',
+            'overtime_approved' => $overtimeApproved,
+        ]);
+
+        $newId = (int) $this->db->lastInsertId();
+        $this->syncSessionFromAttendance($userId, $date, $clockIn, $clockOut, $breakSeconds, $totalWorkSeconds, $status);
+
+        return $this->findById($newId);
+    }
+
+    public function deleteByAdmin(int $attendanceId, array $actor): bool
+    {
+        if (($actor['role'] ?? '') !== 'admin') {
+            throw new RuntimeException('Only admin can delete attendance records.');
+        }
+
+        $record = $this->findById($attendanceId);
+        if (!$record) {
+            throw new RuntimeException('Attendance record not found.');
+        }
+
+        $stmt = $this->db->prepare("DELETE FROM attendance WHERE id = :id");
+        return $stmt->execute(['id' => $attendanceId]);
+    }
+
+    public function listEditableAttendance(array $filters, array $user): array
+    {
+        $params = [];
+        $conditions = ['1=1'];
+
+        if (!empty($filters['from_date']) && !empty($filters['to_date'])) {
+            $conditions[] = 'a.date BETWEEN :from_date AND :to_date';
+            $params['from_date'] = $filters['from_date'];
+            $params['to_date'] = $filters['to_date'];
+        } elseif (!empty($filters['date'])) {
+            $conditions[] = 'a.date = :date';
+            $params['date'] = $filters['date'];
+        }
+
+        if (!empty($filters['user_id'])) {
+            $conditions[] = 'a.user_id = :user_id';
+            $params['user_id'] = (int) $filters['user_id'];
+        }
+
+        if (!empty($filters['status'])) {
+            $conditions[] = 'a.status = :status';
+            $params['status'] = $filters['status'];
+        }
+
+        if (!empty($filters['department'])) {
+            $conditions[] = 'u.department = :department';
+            $params['department'] = $filters['department'];
+        }
+
+        if (!empty($filters['search'])) {
+            $conditions[] = '(u.name LIKE :search OR u.employee_code LIKE :search OR u.email LIKE :search)';
+            $params['search'] = '%' . trim($filters['search']) . '%';
+        }
+
+        $sql = "
+            SELECT a.*, 
+                   u.name, 
+                   u.department, 
+                   u.designation,
+                   u.employee_code,
+                   u.profile_image,
+                   u.profile_thumbnail,
+                   u.profile_image_path
+            FROM attendance a
+            JOIN users u ON u.id = a.user_id
+            WHERE " . implode(' AND ', $conditions) . "
+            ORDER BY a.date DESC, u.name ASC
+        ";
+
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map([$this, 'decorateEntry'], $stmt->fetchAll());
+    }
+
+    public function editableAttendanceSummary(array $records): array
+    {
+        $total = count($records);
+        $present = 0;
+        $late = 0;
+        $absent = 0;
+        $halfDay = 0;
+        $onLeave = 0;
+        $totalWorkSeconds = 0;
+        $totalOvertimeSeconds = 0;
+
+        foreach ($records as $r) {
+            $status = $r['status'] ?? '';
+            if ($status === 'present') {
+                $present++;
+            } elseif ($status === 'late') {
+                $late++;
+            } elseif ($status === 'absent') {
+                $absent++;
+            } elseif ($status === 'half_day') {
+                $halfDay++;
+            } elseif ($status === 'on_leave') {
+                $onLeave++;
+            }
+
+            $totalWorkSeconds += (int) ($r['total_work_seconds'] ?? 0);
+            $totalOvertimeSeconds += (int) ($r['overtime_seconds'] ?? 0);
+        }
+
+        return [
+            'total' => $total,
+            'present' => $present,
+            'late' => $late,
+            'absent' => $absent,
+            'half_day' => $halfDay,
+            'on_leave' => $onLeave,
+            'total_work_time' => $this->formatDuration($totalWorkSeconds),
+            'total_overtime' => $this->formatDuration($totalOvertimeSeconds),
+        ];
+    }
+
     public function autoMarkAbsences(?string $date = null): int
     {
         $targetDate = $date ?: date('Y-m-d');
@@ -861,7 +1226,15 @@ class AttendanceRepository extends BaseRepository
             'email' => $row['email'],
             'department' => $row['department'] ?: 'Unassigned',
             'designation' => $row['designation'] ?: 'Team Member',
+            'employee_code' => $row['employee_code'] ?? null,
+            'shift_name' => $row['shift_name'] ?? 'General',
+            'profile_image' => $row['profile_image'] ?? null,
+            'profile_thumbnail' => $row['profile_thumbnail'] ?? null,
             'profile_image_path' => $row['profile_image_path'] ?? null,
+            'face_reference_thumbnail' => $row['face_reference_thumbnail'] ?? null,
+            'face_reference_image' => $row['face_reference_image'] ?? null,
+            'clock_in' => $row['clock_in'] ?? null,
+            'clock_out' => $row['clock_out'] ?? null,
             'attendance_status' => $attendanceStatus,
             'tracking_status' => $trackingStatus,
             'ui_status' => $uiStatus,
@@ -952,12 +1325,16 @@ class AttendanceRepository extends BaseRepository
 
     private function deriveAttendanceStatus(array $record, ?string $clockIn, ?string $clockOut, int $totalWorkSeconds, array $rules, string $requestedStatus): string
     {
-        if (!$clockIn) {
-            if (($requestedStatus === 'on_leave') || (($record['status'] ?? '') === 'on_leave')) {
-                return 'on_leave';
-            }
+        if (in_array($requestedStatus, ['absent', 'on_leave', 'half_day'], true)) {
+            return $requestedStatus;
+        }
 
+        if (!$clockIn) {
             return 'absent';
+        }
+
+        if (in_array($requestedStatus, ['present', 'late'], true)) {
+            return $requestedStatus;
         }
 
         $date = (string) ($record['date'] ?? date('Y-m-d'));
